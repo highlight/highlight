@@ -42,9 +42,6 @@ updatedAt: 2022-04-01T19:52:59.000Z
     <DocsCard title="SvelteKit" href="../js/sveltekit">
         {"Get started with SvelteKit"}
     </DocsCard>
-
-
-
     <DocsCard title="tRPC" href="../js/trpc">
         {"Get started with tRPC"}
     </DocsCard>
