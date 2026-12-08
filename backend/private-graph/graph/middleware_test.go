@@ -11,6 +11,7 @@ import (
 	"firebase.google.com/go/auth"
 	"github.com/99designs/gqlgen/graphql/handler/transport"
 	"github.com/go-chi/chi"
+	"github.com/highlight-run/highlight/backend/env"
 	"github.com/highlight-run/highlight/backend/model"
 	"github.com/highlight-run/highlight/backend/util"
 	"github.com/lib/pq"
@@ -137,6 +138,92 @@ func TestPrivateMiddlewareDeniesEveryUserSession(t *testing.T) {
 				assertMigrationBlocked(t, rec, nextCalled)
 			})
 		}
+	})
+}
+
+func assertAuthCookieExpired(t *testing.T, rec *httptest.ResponseRecorder, name string) {
+	t.Helper()
+
+	for _, cookie := range rec.Result().Cookies() {
+		if cookie.Name != name {
+			continue
+		}
+		if cookie.Value != "" {
+			t.Fatalf("expected %q cookie to be cleared, got value %q", name, cookie.Value)
+		}
+		if cookie.MaxAge != -1 {
+			t.Fatalf("expected %q cookie MaxAge -1, got %d", name, cookie.MaxAge)
+		}
+		if cookie.Expires.Unix() != 0 {
+			t.Fatalf("expected %q cookie to expire at the Unix epoch, got %s", name, cookie.Expires)
+		}
+		return
+	}
+	t.Fatalf("expected %q cookie to be expired, got %v", name, rec.Result().Cookies())
+}
+
+func TestPrivateMiddlewareAllowsOAuthLogout(t *testing.T) {
+	previousAuthClient := AuthClient
+	defer func() { AuthClient = previousAuthClient }()
+	AuthClient = &fakeAuthClient{uid: "oauth-user"}
+
+	previousFrontendURI := env.Config.FrontendUri
+	env.Config.FrontendUri = "https://app.example.com"
+	defer func() { env.Config.FrontendUri = previousFrontendURI }()
+
+	client := &OAuthAuthClient{}
+	for _, path := range []string{"/private/oauth/logout", "/oauth/logout"} {
+		t.Run(path, func(t *testing.T) {
+			nextCalled := false
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				nextCalled = true
+				client.handleLogout(w, r)
+			})
+
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			req.Header.Set(tokenCookieName, "oauth-session-token")
+			rec := httptest.NewRecorder()
+
+			PrivateMiddleware(next).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected logout to reach its handler, got status %d: %s", rec.Code, rec.Body.String())
+			}
+			if !nextCalled {
+				t.Fatal("expected the logout handler to be reached")
+			}
+			for _, name := range []string{stateCookieName, tokenCookieName, oauthClientIDCookieName} {
+				assertAuthCookieExpired(t, rec, name)
+			}
+		})
+	}
+
+	t.Run("non-POST logout remains denied", func(t *testing.T) {
+		nextCalled := false
+		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			nextCalled = true
+			w.WriteHeader(http.StatusOK)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/private/oauth/logout", nil)
+		req.Header.Set(tokenCookieName, "oauth-session-token")
+		rec := httptest.NewRecorder()
+
+		PrivateMiddleware(next).ServeHTTP(rec, req)
+
+		assertMigrationBlocked(t, rec, nextCalled)
+	})
+
+	t.Run("GraphQL remains denied", func(t *testing.T) {
+		nextCalled := false
+		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			nextCalled = true
+			w.WriteHeader(http.StatusOK)
+		})
+		rec := httptest.NewRecorder()
+
+		PrivateMiddleware(next).ServeHTTP(rec, authenticatedRequest(`{"operationName":"GetAdmin"}`))
+
+		assertMigrationBlocked(t, rec, nextCalled)
 	})
 }
 

@@ -52,6 +52,16 @@ func isDeprecatedUserSession(ctx context.Context) bool {
 	return !simple
 }
 
+// isOAuthLogoutRequest matches only the cookie-clearing OAuth logout endpoint
+// in both private-graph runtime mount forms. It must not be broadened to other
+// paths or methods.
+func isOAuthLogoutRequest(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	return r.URL.Path == "/oauth/logout" || r.URL.Path == "/private/oauth/logout"
+}
+
 var HighlightAdminEmailDomains = []string{"@highlight.run", "@highlight.io"}
 var EnterpriseAuthModes = []AuthMode{Firebase, OAuth}
 
@@ -145,10 +155,9 @@ func PrivateMiddleware(next http.Handler) http.Handler {
 				return
 			}
 			// All Highlight user access is deprecated. Deny every
-			// authenticated user session, regardless of when it was
-			// authenticated or whether its workspace/project was
-			// previously allowlisted.
-			if isDeprecatedUserSession(ctx) {
+			// authenticated user session except the exact OAuth logout
+			// endpoint, which must remain reachable to clear auth cookies.
+			if isDeprecatedUserSession(ctx) && !isOAuthLogoutRequest(r) {
 				writeMigrationBlockedError(w)
 				return
 			}
