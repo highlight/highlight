@@ -94,6 +94,7 @@ const ModalHeader: React.FC<React.PropsWithChildren> = ({ children }) => {
 
 			<ButtonIcon
 				icon={<IconSolidX />}
+				aria-label="Close dialog"
 				size="xSmall"
 				emphasis="low"
 				kind="secondary"
