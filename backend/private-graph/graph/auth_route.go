@@ -16,6 +16,7 @@ const (
 	tokenCookieName                 = "token"
 	loginExpiry                     = time.Hour * 24 * 7
 	loginError                      = "invalid email/password provided"
+	loginDeprecatedError            = loginDeprecatedMessage
 	passwordLoginConfigurationError = "password auth mode not properly configured"
 	oauthCallbackError              = "oauth2 callback failed"
 	oauthError                      = "oauth2 login failed"

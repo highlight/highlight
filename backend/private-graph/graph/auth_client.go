@@ -155,18 +155,25 @@ func (c *PasswordAuthClient) handleLogin(w http.ResponseWriter, req *http.Reques
 	if err != nil {
 		log.WithContext(ctx).WithError(err).Error("failed to unmarshal login details")
 		http.Error(w, loginError, http.StatusInternalServerError)
+		return
 	}
 
 	response, err := c.performLogin(ctx, credentials)
 	if err != nil {
 		log.WithContext(ctx).WithError(err).Error("failed to validate login")
+		if err.Error() == loginDeprecatedError {
+			http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+			return
+		}
 		http.Error(w, loginError, http.StatusInternalServerError)
+		return
 	}
 
 	jsonResponse, err := json.Marshal(response)
 	if err != nil {
 		log.WithContext(ctx).Error(err)
 		http.Error(w, loginError, http.StatusInternalServerError)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -178,6 +185,9 @@ func (c *PasswordAuthClient) handleLogin(w http.ResponseWriter, req *http.Reques
 }
 
 func (c *PasswordAuthClient) performLogin(_ context.Context, credentials LoginCredentials) (map[string]interface{}, error) {
+	if loginsDeprecated() {
+		return nil, e.New(loginDeprecatedError)
+	}
 	if adminPassword == "" {
 		return nil, e.New(passwordLoginConfigurationError)
 	}
@@ -197,6 +207,7 @@ func (c *PasswordAuthClient) performLogin(_ context.Context, credentials LoginCr
 	atClaims["exp"] = time.Now().Add(loginExpiry).Unix()
 	atClaims["email"] = user.Email
 	atClaims["uid"] = user.Email
+	atClaims["auth_time"] = time.Now().Unix()
 	at := jwt.NewWithClaims(jwt.SigningMethodHS256, atClaims)
 
 	token, err := at.SignedString([]byte(JwtAccessSecret))
@@ -244,6 +255,7 @@ func (c *FirebaseAuthClient) updateContextWithAuthenticatedUser(ctx context.Cont
 			return ctx, e.Wrap(err, "invalid id token")
 		}
 		uid = t.UID
+		ctx = context.WithValue(ctx, model.ContextKeys.AuthTime, t.AuthTime)
 		if userRecord, err := c.authClient.GetUser(ctx, uid); err == nil {
 			email = userRecord.Email
 
@@ -384,6 +396,11 @@ func (c *OAuthAuthClient) handleRedirect(w http.ResponseWriter, r *http.Request)
 	span, ctx := util.StartSpanFromContext(r.Context(), "auth.oauth.handleRedirect")
 	defer span.Finish()
 
+	if loginsDeprecated() {
+		http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+		return
+	}
+
 	state := util.GenerateRandomString(32)
 	c.setCallbackCookie(w, r, stateCookieName, state)
 
@@ -413,6 +430,12 @@ func (c *OAuthAuthClient) handleLogout(w http.ResponseWriter, req *http.Request)
 func (c *OAuthAuthClient) handleOAuth2Callback(w http.ResponseWriter, r *http.Request) {
 	span, ctx := util.StartSpanFromContext(r.Context(), "auth.oauth.handleOAuth2Callback")
 	defer span.Finish()
+
+	if loginsDeprecated() {
+		http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+		return
+	}
+
 	// validate state cookie
 
 	if provider := r.URL.Query().Get("iss"); provider != "" {
@@ -556,6 +579,7 @@ func (c *OAuthAuthClient) updateContextWithAuthenticatedUser(ctx context.Context
 	ctx = context.WithValue(ctx, model.ContextKeys.UID, claims.Subject)
 	ctx = context.WithValue(ctx, model.ContextKeys.Email, claims.Email)
 	ctx = context.WithValue(ctx, model.ContextKeys.SSOClientID, clientID)
+	ctx = context.WithValue(ctx, model.ContextKeys.AuthTime, idToken.IssuedAt.Unix())
 
 	// Update admin last activity
 	if err := UpdateAdminLastActivityDB(ctx, c.store.DB, claims.Subject); err != nil {
@@ -736,6 +760,9 @@ func updateContextWithJWTToken(ctx context.Context, token string) (context.Conte
 
 		email = claims["email"].(string)
 		uid = claims["uid"].(string)
+		if authTime, ok := claims["auth_time"].(float64); ok {
+			ctx = context.WithValue(ctx, model.ContextKeys.AuthTime, int64(authTime))
+		}
 	}
 
 	ctx = context.WithValue(ctx, model.ContextKeys.UID, uid)

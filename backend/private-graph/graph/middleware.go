@@ -39,6 +39,11 @@ var migrationBlockedResponse = []byte(`{"errors":[{"message":"Highlight has migr
 // Uses a single query that joins system_configurations to avoid two round trips.
 // Fails open (returns true) when: no store, no UID, no config row, or empty allowlist.
 func isUserInAllowedWorkspace(ctx context.Context, uid string) bool {
+	// New logins are blocked for every workspace, including workspaces that
+	// were previously exempt via the migration allowlist.
+	if isNewLogin(ctx) {
+		return false
+	}
 	if migrationStore == nil || uid == "" {
 		return true
 	}
@@ -127,6 +132,9 @@ func getStringVar(vars map[string]interface{}, key string) string {
 // allowlist, without requiring the user to be a member. This supports the invite
 // flow where a user hasn't joined the workspace yet.
 func isWorkspaceInAllowlist(ctx context.Context, workspaceID string) bool {
+	if isNewLogin(ctx) {
+		return false
+	}
 	if migrationStore == nil || workspaceID == "" {
 		return true
 	}
@@ -151,6 +159,9 @@ func isWorkspaceInAllowlist(ctx context.Context, workspaceID string) bool {
 // isProjectInAllowedWorkspace checks if a project belongs to a workspace that
 // is in the migration allowlist.
 func isProjectInAllowedWorkspace(ctx context.Context, projectID string) bool {
+	if isNewLogin(ctx) {
+		return false
+	}
 	if migrationStore == nil || projectID == "" {
 		return true
 	}
@@ -274,6 +285,12 @@ func PrivateMiddleware(next http.Handler) http.Handler {
 			// Bypass for operations that run before the user has joined any workspace
 			// (signup/onboarding/invite acceptance).
 			if uid, ok := ctx.Value(model.ContextKeys.UID).(string); ok && uid != "" {
+				// A new login is never allowed, regardless of the migration
+				// allowlist or any operation bypass.
+				if isNewLogin(ctx) {
+					writeMigrationBlockedError(w)
+					return
+				}
 				gqlReq := parseGraphQLRequest(r)
 				opName := gqlReq.OperationName
 				if !migrationBypassOperations[opName] && !isUserInAllowedWorkspace(ctx, uid) {
@@ -344,6 +361,9 @@ func WebsocketInitializationFunction() transport.WebsocketInitFunc {
 		}
 		// Check if the authenticated user belongs to an allowed workspace
 		if uid, ok := ctx.Value(model.ContextKeys.UID).(string); ok && uid != "" {
+			if isNewLogin(ctx) {
+				return ctx, &initPayload, fmt.Errorf("Highlight has migrated to LaunchDarkly")
+			}
 			if !isUserInAllowedWorkspace(ctx, uid) {
 				return ctx, &initPayload, fmt.Errorf("Highlight has migrated to LaunchDarkly")
 			}
