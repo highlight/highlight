@@ -117,7 +117,6 @@ var ContextKeys = struct {
 	ZapierProject  contextString
 	SessionId      contextString
 	SSOClientID    contextString
-	AuthTime       contextString
 }{
 	IP:             "ip",
 	UserAgent:      "userAgent",
@@ -129,7 +128,6 @@ var ContextKeys = struct {
 	ZapierProject:  "project",
 	SessionId:      "sessionId",
 	SSOClientID:    "clientID",
-	AuthTime:       "authTime",
 }
 
 var Models = []interface{}{

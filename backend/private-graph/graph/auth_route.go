@@ -2,7 +2,6 @@ package graph
 
 import (
 	"firebase.google.com/go/auth"
-	"github.com/highlight-run/highlight/backend/env"
 	"time"
 )
 
@@ -12,17 +11,14 @@ type LoginCredentials struct {
 }
 
 const (
-	stateCookieName                 = "state"
-	tokenCookieName                 = "token"
-	loginExpiry                     = time.Hour * 24 * 7
-	loginError                      = "invalid email/password provided"
-	loginDeprecatedError            = loginDeprecatedMessage
-	passwordLoginConfigurationError = "password auth mode not properly configured"
-	oauthCallbackError              = "oauth2 callback failed"
-	oauthError                      = "oauth2 login failed"
+	stateCookieName        = "state"
+	tokenCookieName        = "token"
+	loginExpiry            = time.Hour * 24 * 7
+	loginError             = "invalid email/password provided"
+	loginDeprecatedMessage = "Highlight is deprecated. Please use LaunchDarkly instead."
+	loginDeprecatedError   = loginDeprecatedMessage
+	oauthError             = "oauth2 login failed"
 )
-
-var adminPassword = env.Config.AuthAdminPassword
 
 func GetPasswordAuthUser(email string) *auth.UserInfo {
 	return &auth.UserInfo{

@@ -2,14 +2,14 @@ package graph
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"firebase.google.com/go/auth"
+	"github.com/99designs/gqlgen/graphql/handler/transport"
 	"github.com/go-chi/chi"
 	"github.com/highlight-run/highlight/backend/model"
 	"github.com/highlight-run/highlight/backend/util"
@@ -17,111 +17,12 @@ import (
 	"github.com/openlyinc/pointy"
 )
 
-func TestIsNewLogin(t *testing.T) {
-	existingSession := context.WithValue(
-		context.Background(),
-		model.ContextKeys.AuthTime,
-		loginsDeprecatedAt.Add(-time.Hour).Unix(),
-	)
-	if isNewLogin(existingSession) {
-		t.Fatal("a session authenticated before the deprecation must be treated as an existing session")
-	}
-
-	newLogin := context.WithValue(
-		context.Background(),
-		model.ContextKeys.AuthTime,
-		loginsDeprecatedAt.Add(time.Hour).Unix(),
-	)
-	if !isNewLogin(newLogin) {
-		t.Fatal("a session authenticated after the deprecation must be treated as a new login")
-	}
-
-	atDeprecation := context.WithValue(
-		context.Background(),
-		model.ContextKeys.AuthTime,
-		loginsDeprecatedAt.Unix(),
-	)
-	if !isNewLogin(atDeprecation) {
-		t.Fatal("a session authenticated at the deprecation time must be treated as a new login")
-	}
-
-	if isNewLogin(context.Background()) {
-		t.Fatal("requests without an auth time must keep the existing behavior")
-	}
-}
-
-func TestMigrationAllowlistDoesNotExemptNewLogins(t *testing.T) {
-	util.RunTestWithDBWipe(t, DB, func(t *testing.T) {
-		workspace := model.Workspace{Name: pointy.String("formerly allowlisted")}
-		if err := DB.Create(&workspace).Error; err != nil {
-			t.Fatal(err)
-		}
-		admin := model.Admin{
-			UID:   pointy.String("allowlisted-admin"),
-			Email: pointy.String("allowlisted@example.com"),
-		}
-		if err := DB.Create(&admin).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := DB.Create(&model.WorkspaceAdmin{
-			AdminID:     admin.ID,
-			WorkspaceID: workspace.ID,
-		}).Error; err != nil {
-			t.Fatal(err)
-		}
-		project := model.Project{WorkspaceID: workspace.ID}
-		if err := DB.Create(&project).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := DB.Create(&model.SystemConfiguration{
-			Active:             true,
-			MigrationAllowlist: pq.Int64Array{int64(workspace.ID)},
-		}).Error; err != nil {
-			t.Fatal(err)
-		}
-
-		baseCtx := context.WithValue(context.Background(), model.ContextKeys.UID, *admin.UID)
-		existingSession := context.WithValue(
-			baseCtx,
-			model.ContextKeys.AuthTime,
-			loginsDeprecatedAt.Add(-time.Hour).Unix(),
-		)
-		if !isUserInAllowedWorkspace(existingSession, *admin.UID) {
-			t.Fatal("an existing session in an allowlisted workspace should keep access")
-		}
-		if !isWorkspaceInAllowlist(existingSession, strconv.Itoa(workspace.ID)) {
-			t.Fatal("an existing session should still see the allowlisted workspace")
-		}
-		if !isProjectInAllowedWorkspace(existingSession, strconv.Itoa(project.ID)) {
-			t.Fatal("an existing session should still see a project in the allowlisted workspace")
-		}
-
-		newLogin := context.WithValue(
-			baseCtx,
-			model.ContextKeys.AuthTime,
-			loginsDeprecatedAt.Add(time.Hour).Unix(),
-		)
-		if isUserInAllowedWorkspace(newLogin, *admin.UID) {
-			t.Fatal("a new login must not be exempt because its workspace is allowlisted")
-		}
-		if isWorkspaceInAllowlist(newLogin, strconv.Itoa(workspace.ID)) {
-			t.Fatal("a formerly allowlisted workspace must not be exempt for a new login")
-		}
-		if isProjectInAllowedWorkspace(newLogin, strconv.Itoa(project.ID)) {
-			t.Fatal("a project in a formerly allowlisted workspace must not be exempt for a new login")
-		}
-	})
-}
-
 type fakeAuthClient struct {
-	uid      string
-	authTime int64
+	uid string
 }
 
 func (f *fakeAuthClient) updateContextWithAuthenticatedUser(ctx context.Context, _ http.ResponseWriter, _ *http.Request, _ string) (context.Context, error) {
-	ctx = context.WithValue(ctx, model.ContextKeys.UID, f.uid)
-	ctx = context.WithValue(ctx, model.ContextKeys.AuthTime, f.authTime)
-	return ctx, nil
+	return context.WithValue(ctx, model.ContextKeys.UID, f.uid), nil
 }
 
 func (f *fakeAuthClient) GetUser(_ context.Context, _ string) (*auth.UserRecord, error) {
@@ -130,139 +31,155 @@ func (f *fakeAuthClient) GetUser(_ context.Context, _ string) (*auth.UserRecord,
 
 func (f *fakeAuthClient) SetupListeners(_ chi.Router) {}
 
-func TestPrivateMiddlewareBlocksNewLoginForAllowlistedWorkspace(t *testing.T) {
+type allowlistedLoginFixture struct {
+	workspace model.Workspace
+	admin     model.Admin
+	project   model.Project
+}
+
+func createAllowlistedLoginFixture(t *testing.T) allowlistedLoginFixture {
+	t.Helper()
+
+	workspace := model.Workspace{Name: pointy.String("formerly allowlisted")}
+	if err := DB.Create(&workspace).Error; err != nil {
+		t.Fatal(err)
+	}
+	admin := model.Admin{
+		UID:   pointy.String("allowlisted-admin"),
+		Email: pointy.String("allowlisted@example.com"),
+	}
+	if err := DB.Create(&admin).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.WorkspaceAdmin{
+		AdminID:     admin.ID,
+		WorkspaceID: workspace.ID,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	project := model.Project{WorkspaceID: workspace.ID}
+	if err := DB.Create(&project).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Create(&model.SystemConfiguration{
+		Active:             true,
+		MigrationAllowlist: pq.Int64Array{int64(workspace.ID)},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	return allowlistedLoginFixture{workspace: workspace, admin: admin, project: project}
+}
+
+func authenticatedRequest(body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/private", strings.NewReader(body))
+	req.Header.Set(tokenCookieName, "pre-existing-session-token")
+	return req
+}
+
+func assertMigrationBlocked(t *testing.T, rec *httptest.ResponseRecorder, nextCalled bool) {
+	t.Helper()
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected status %d, got %d", http.StatusForbidden, rec.Code)
+	}
+	if nextCalled {
+		t.Fatal("the GraphQL handler must not be reached")
+	}
+	if !strings.Contains(rec.Body.String(), "MIGRATION_BLOCKED") {
+		t.Fatalf("expected a migration-blocked response, got %q", rec.Body.String())
+	}
+}
+
+func TestPrivateMiddlewareDeniesEveryUserSession(t *testing.T) {
 	util.RunTestWithDBWipe(t, DB, func(t *testing.T) {
-		workspace := model.Workspace{Name: pointy.String("formerly allowlisted")}
-		if err := DB.Create(&workspace).Error; err != nil {
-			t.Fatal(err)
-		}
-		admin := model.Admin{
-			UID:   pointy.String("allowlisted-admin"),
-			Email: pointy.String("allowlisted@example.com"),
-		}
-		if err := DB.Create(&admin).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := DB.Create(&model.WorkspaceAdmin{
-			AdminID:     admin.ID,
-			WorkspaceID: workspace.ID,
-		}).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := DB.Create(&model.SystemConfiguration{
-			Active:             true,
-			MigrationAllowlist: pq.Int64Array{int64(workspace.ID)},
-		}).Error; err != nil {
-			t.Fatal(err)
-		}
+		fixture := createAllowlistedLoginFixture(t)
 
 		previousAuthClient := AuthClient
 		defer func() { AuthClient = previousAuthClient }()
-		AuthClient = &fakeAuthClient{
-			uid:      *admin.UID,
-			authTime: loginsDeprecatedAt.Add(time.Hour).Unix(),
+		// No auth-time information is set: this represents any valid
+		// pre-existing session, including one authenticated before deployment.
+		AuthClient = &fakeAuthClient{uid: *fixture.admin.UID}
+
+		tests := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "pre-existing session",
+				body: `{"operationName":"ExistingSessionQuery"}`,
+			},
+			{
+				name: "migration bypass operation",
+				body: `{"operationName":"GetAdmin"}`,
+			},
+			{
+				name: "formerly allowlisted workspace",
+				body: fmt.Sprintf(`{"operationName":"GetAdminRole","variables":{"workspace_id":"%d"}}`, fixture.workspace.ID),
+			},
+			{
+				name: "formerly allowlisted project",
+				body: fmt.Sprintf(`{"operationName":"GetAdminRoleByProject","variables":{"project_id":"%d"}}`, fixture.project.ID),
+			},
 		}
 
-		nextCalled := false
-		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			nextCalled = true
-			w.WriteHeader(http.StatusOK)
-		})
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				nextCalled := false
+				next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					nextCalled = true
+					w.WriteHeader(http.StatusOK)
+				})
 
-		req := httptest.NewRequest(http.MethodPost, "/private", strings.NewReader(`{"operationName":"GetAdmin"}`))
-		req.Header.Set(tokenCookieName, "test-token")
-		rec := httptest.NewRecorder()
-		PrivateMiddleware(next).ServeHTTP(rec, req)
+				rec := httptest.NewRecorder()
+				PrivateMiddleware(next).ServeHTTP(rec, authenticatedRequest(tc.body))
 
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("expected a new login for a formerly allowlisted workspace to be blocked, got status %d", rec.Code)
-		}
-		if nextCalled {
-			t.Fatal("the GraphQL handler must not be reached for a new login")
+				assertMigrationBlocked(t, rec, nextCalled)
+			})
 		}
 	})
 }
 
-func TestPrivateMiddlewareAllowsExistingSessionForAllowlistedWorkspace(t *testing.T) {
-	util.RunTestWithDBWipe(t, DB, func(t *testing.T) {
-		workspace := model.Workspace{Name: pointy.String("formerly allowlisted")}
-		if err := DB.Create(&workspace).Error; err != nil {
-			t.Fatal(err)
-		}
-		admin := model.Admin{
-			UID:   pointy.String("allowlisted-admin"),
-			Email: pointy.String("allowlisted@example.com"),
-		}
-		if err := DB.Create(&admin).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := DB.Create(&model.WorkspaceAdmin{
-			AdminID:     admin.ID,
-			WorkspaceID: workspace.ID,
-		}).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := DB.Create(&model.SystemConfiguration{
-			Active:             true,
-			MigrationAllowlist: pq.Int64Array{int64(workspace.ID)},
-		}).Error; err != nil {
-			t.Fatal(err)
-		}
+func TestWebsocketInitializationDeniesUserSession(t *testing.T) {
+	previousAuthClient := AuthClient
+	defer func() { AuthClient = previousAuthClient }()
+	AuthClient = &fakeAuthClient{uid: "pre-existing-user"}
 
-		previousAuthClient := AuthClient
-		defer func() { AuthClient = previousAuthClient }()
-		AuthClient = &fakeAuthClient{
-			uid:      *admin.UID,
-			authTime: loginsDeprecatedAt.Add(-time.Hour).Unix(),
-		}
-
-		nextCalled := false
-		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			nextCalled = true
-			w.WriteHeader(http.StatusOK)
-		})
-
-		req := httptest.NewRequest(http.MethodPost, "/private", strings.NewReader(`{"operationName":"ExistingSessionQuery"}`))
-		req.Header.Set(tokenCookieName, "test-token")
-		rec := httptest.NewRecorder()
-		PrivateMiddleware(next).ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected an existing session in an allowlisted workspace to keep access, got status %d", rec.Code)
-		}
-		if !nextCalled {
-			t.Fatal("the GraphQL handler should be reached for an existing session")
-		}
-	})
+	init := WebsocketInitializationFunction()
+	_, payload, err := init(context.Background(), transport.InitPayload{"token": "pre-existing-session-token"})
+	if err == nil {
+		t.Fatal("expected websocket initialization to reject a pre-existing user session")
+	}
+	if payload == nil {
+		t.Fatal("expected the websocket init payload to be returned with the error")
+	}
+	if !strings.Contains(err.Error(), "migrated to LaunchDarkly") {
+		t.Fatalf("expected a migration-blocked websocket error, got %q", err.Error())
+	}
 }
 
 func TestPasswordLoginIsDeprecated(t *testing.T) {
-	if !loginsDeprecated() {
-		t.Skip("login deprecation is not active yet")
-	}
-
 	client := &PasswordAuthClient{}
-	req := httptest.NewRequest(
-		http.MethodPost,
-		"/login",
-		strings.NewReader(`{"email":"user@example.com","password":"password"}`),
-	)
-	rec := httptest.NewRecorder()
-	client.handleLogin(rec, req)
+	for name, body := range map[string]string{
+		"valid credentials": `{"email":"user@example.com","password":"password"}`,
+		"malformed request": `{`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			client.handleLogin(rec, req)
 
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected password login to be forbidden, got status %d", rec.Code)
-	}
-	if !strings.Contains(rec.Body.String(), loginDeprecatedMessage) {
-		t.Fatalf("expected deprecation message, got %q", rec.Body.String())
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("expected password login to be forbidden, got status %d", rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), loginDeprecatedMessage) {
+				t.Fatalf("expected deprecation message, got %q", rec.Body.String())
+			}
+		})
 	}
 }
 
 func TestOAuthLoginIsDeprecated(t *testing.T) {
-	if !loginsDeprecated() {
-		t.Skip("login deprecation is not active yet")
-	}
-
 	client := &OAuthAuthClient{}
 	for name, handler := range map[string]http.HandlerFunc{
 		"redirect": client.handleRedirect,
@@ -280,5 +197,96 @@ func TestOAuthLoginIsDeprecated(t *testing.T) {
 				t.Fatalf("expected deprecation message, got %q", rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestValidateTokenIsDeprecated(t *testing.T) {
+	for name, handler := range map[string]http.HandlerFunc{
+		"password": (&PasswordAuthClient{}).validateToken,
+		"oauth":    (&OAuthAuthClient{}).validateToken,
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/validate-token", nil)
+			rec := httptest.NewRecorder()
+			handler(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("expected token validation to be forbidden, got status %d", rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), loginDeprecatedMessage) {
+				t.Fatalf("expected deprecation message, got %q", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestPrivateMiddlewarePreservesSimpleDemoAuth(t *testing.T) {
+	previousAuthClient := AuthClient
+	defer func() { AuthClient = previousAuthClient }()
+	AuthClient = &SimpleAuthClient{}
+
+	nextCalled := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+	rec := httptest.NewRecorder()
+	PrivateMiddleware(next).ServeHTTP(rec, authenticatedRequest(`{"operationName":"DemoQuery"}`))
+
+	if rec.Code != http.StatusOK || !nextCalled {
+		t.Fatalf("expected simple/demo authentication to keep working, got status %d", rec.Code)
+	}
+}
+
+func TestPrivateMiddlewarePreservesAPIKeyAccess(t *testing.T) {
+	previousHandler := workspaceTokenHandler
+	defer func() { workspaceTokenHandler = previousHandler }()
+
+	workspaceID := 1
+	workspaceTokenHandler = func(_ context.Context, _ string) (*int, error) {
+		return &workspaceID, nil
+	}
+
+	nextCalled := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/private", strings.NewReader(`{"operationName":"APIKeyQuery"}`))
+	req.Header.Set("ApiKey", "test-api-key")
+	rec := httptest.NewRecorder()
+
+	PrivateMiddleware(next).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || !nextCalled {
+		t.Fatalf("expected API-key authentication to keep working, got status %d", rec.Code)
+	}
+}
+
+func TestPrivateMiddlewarePreservesSourcemapTokenAccess(t *testing.T) {
+	previousHandler := workspaceTokenHandler
+	defer func() { workspaceTokenHandler = previousHandler }()
+
+	workspaceID := 1
+	workspaceTokenHandler = func(_ context.Context, _ string) (*int, error) {
+		return &workspaceID, nil
+	}
+
+	nextCalled := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/private",
+		strings.NewReader(`{"variables":{"api_key":"test-sourcemap-token"}}`),
+	)
+	rec := httptest.NewRecorder()
+
+	PrivateMiddleware(next).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || !nextCalled {
+		t.Fatalf("expected sourcemap-token authentication to keep working, got status %d", rec.Code)
 	}
 }
