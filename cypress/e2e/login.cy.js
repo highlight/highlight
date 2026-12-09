@@ -24,7 +24,7 @@ describe('login spec', () => {
 		cy.intercept('POST', '/private/login').as('passwordLogin')
 	})
 
-	it('denies password login and shows the deprecation dialog', () => {
+	it('shows the deprecation dialog and keeps password login working', () => {
 		cy.visit('/1/buttons')
 
 		cy.location('pathname').should('eq', '/sign_in')
@@ -35,15 +35,16 @@ describe('login spec', () => {
 		cy.get('[name="password"]').should('be.visible').type('password')
 		cy.get('button[type="submit"]').click()
 
-		cy.wait('@passwordLogin').its('response.statusCode').should('eq', 403)
+		cy.wait('@passwordLogin').its('response.statusCode').should('eq', 200)
 
-		// A denied login must leave the user on the auth page with no
-		// password-auth token persisted in the browser.
-		cy.location('pathname').should('eq', '/sign_in')
-		cy.contains('Invalid credentials').should('be.visible')
+		// Password auth is intentionally unchanged by the OAuth-only
+		// deprecation, so the pre-PR password login still succeeds.
 		cy.window().then((win) => {
-			expect(win.localStorage.getItem('XNnrgjSyZjjEANuxFBG4nXw4p8GvMtrK'))
-				.to.be.null
+			const data = JSON.parse(
+				win.localStorage.getItem('XNnrgjSyZjjEANuxFBG4nXw4p8GvMtrK') ||
+					'{}',
+			)
+			expect(data.token).to.be.a('string').and.not.be.empty
 		})
 	})
 })

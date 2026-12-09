@@ -2,11 +2,15 @@ package graph
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	firebase "firebase.google.com/go"
 	"firebase.google.com/go/auth"
 	"fmt"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/go-chi/chi"
+	"github.com/go-redis/cache/v9"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/highlight-run/highlight/backend/env"
 	"github.com/highlight-run/highlight/backend/model"
@@ -16,6 +20,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/sendgrid/sendgrid-go/helpers/mail"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
 	"net/http"
@@ -26,7 +31,22 @@ import (
 
 const (
 	oauthClientIDCookieName = "highlight_oauth_client_id"
+	loginDeprecatedMessage  = "Highlight is deprecated. Please use LaunchDarkly instead."
 )
+
+// loginsDisabled disables OAuth login and all OAuth-authenticated user sessions.
+// Set it to false to restore the previous OAuth login behavior.
+var loginsDisabled = true
+
+// isOAuthLogoutRequest matches only the cookie-clearing OAuth logout endpoint
+// in both private-graph runtime mount forms. It must not be broadened to other
+// paths or methods.
+func isOAuthLogoutRequest(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodPost {
+		return false
+	}
+	return r.URL.Path == "/oauth/logout" || r.URL.Path == "/private/oauth/logout"
+}
 
 type Client interface {
 	updateContextWithAuthenticatedUser(ctx context.Context, w http.ResponseWriter, r *http.Request, token string) (context.Context, error)
@@ -45,11 +65,13 @@ type FirebaseAuthClient struct {
 type OAuthClient struct {
 	domains      []string
 	oidcProvider *oidc.Provider
+	oauthConfig  *oauth2.Config
 }
 
 type OAuthAuthClient struct {
-	store            *store.Store
-	oauthClientsByID map[string]*OAuthClient
+	store                  *store.Store
+	oauthClientsByID       map[string]*OAuthClient
+	oauthClientsByProvider map[string]*OAuthClient
 }
 
 type CloudAuthClient struct {
@@ -102,8 +124,36 @@ func (c *PasswordAuthClient) GetUser(_ context.Context, uid string) (*auth.UserR
 	}, nil
 }
 
-func (c *PasswordAuthClient) validateToken(w http.ResponseWriter, _ *http.Request) {
-	http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+func (c *PasswordAuthClient) validateToken(w http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
+
+	email := ctx.Value(model.ContextKeys.Email)
+	uid := ctx.Value(model.ContextKeys.UID)
+
+	if email == nil || uid == nil {
+		log.WithContext(ctx).Error(e.New(loginError))
+		http.Error(w, "", http.StatusUnauthorized)
+		return
+	}
+
+	user := GetPasswordAuthUser(email.(string))
+
+	response := make(map[string]interface{})
+	response["user"] = user
+
+	jsonResponse, err := json.Marshal(response)
+	if err != nil {
+		log.WithContext(ctx).Error(err)
+		http.Error(w, "", http.StatusInternalServerError)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, err = w.Write(jsonResponse)
+
+	if err != nil {
+		log.WithContext(ctx).Error(e.Wrap(err, "error writing validate-auth-token response"))
+	}
 }
 
 func (c *PasswordAuthClient) SetupListeners(r chi.Router) {
@@ -113,16 +163,66 @@ func (c *PasswordAuthClient) SetupListeners(r chi.Router) {
 }
 
 func (c *PasswordAuthClient) handleLogin(w http.ResponseWriter, req *http.Request) {
-	if _, err := c.performLogin(req.Context(), LoginCredentials{}); err != nil {
-		log.WithContext(req.Context()).WithError(err).Error("failed to validate login")
-		http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
-		return
+	ctx := req.Context()
+
+	var credentials LoginCredentials
+	err := json.NewDecoder(req.Body).Decode(&credentials)
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error("failed to unmarshal login details")
+		http.Error(w, loginError, http.StatusInternalServerError)
 	}
-	http.Error(w, loginError, http.StatusInternalServerError)
+
+	response, err := c.performLogin(ctx, credentials)
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error("failed to validate login")
+		http.Error(w, loginError, http.StatusInternalServerError)
+	}
+
+	jsonResponse, err := json.Marshal(response)
+	if err != nil {
+		log.WithContext(ctx).Error(err)
+		http.Error(w, loginError, http.StatusInternalServerError)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, err = w.Write(jsonResponse)
+	if err != nil {
+		log.WithContext(ctx).Error(e.Wrap(err, "error writing password-auth login response"))
+	}
 }
 
-func (c *PasswordAuthClient) performLogin(_ context.Context, _ LoginCredentials) (map[string]interface{}, error) {
-	return nil, e.New(loginDeprecatedError)
+func (c *PasswordAuthClient) performLogin(_ context.Context, credentials LoginCredentials) (map[string]interface{}, error) {
+	if adminPassword == "" {
+		return nil, e.New(passwordLoginConfigurationError)
+	}
+	if adminPassword != credentials.Password {
+		return nil, e.New(loginError)
+	}
+
+	_, err := mail.ParseEmail(credentials.Email)
+	if err != nil {
+		return nil, err
+	}
+
+	user := GetPasswordAuthUser(credentials.Email)
+
+	atClaims := jwt.MapClaims{}
+	atClaims["authorized"] = true
+	atClaims["exp"] = time.Now().Add(loginExpiry).Unix()
+	atClaims["email"] = user.Email
+	atClaims["uid"] = user.Email
+	at := jwt.NewWithClaims(jwt.SigningMethodHS256, atClaims)
+
+	token, err := at.SignedString([]byte(JwtAccessSecret))
+	if err != nil {
+		return nil, err
+	}
+
+	response := make(map[string]interface{})
+	response["token"] = token
+	response["user"] = user
+	return response, nil
 }
 
 func (c *PasswordAuthClient) updateContextWithAuthenticatedUser(ctx context.Context, w http.ResponseWriter, r *http.Request, token string) (context.Context, error) {
@@ -182,6 +282,19 @@ func (c *FirebaseAuthClient) updateContextWithAuthenticatedUser(ctx context.Cont
 	return ctx, nil
 }
 
+func (c *OAuthAuthClient) getOAuthConfig(r *http.Request) (*oauth2.Config, error) {
+	span, ctx := util.StartSpanFromContext(r.Context(), "auth.oauth.getOAuthConfig")
+	defer span.Finish()
+
+	clientID := extractClientID(r)
+	client := c.oauthClientsByID[clientID]
+	if client == nil {
+		log.WithContext(ctx).WithField("clientID", clientID).Error("no oauth client found")
+		return nil, e.New(oauthError)
+	}
+	return client.oauthConfig, nil
+}
+
 func (c *OAuthAuthClient) getOIDCProvider(r *http.Request) (*oidc.Provider, error) {
 	span, ctx := util.StartSpanFromContext(r.Context(), "auth.oauth.getOIDCProvider")
 	defer span.Finish()
@@ -239,12 +352,75 @@ func (c *OAuthAuthClient) setCallbackCookie(w http.ResponseWriter, r *http.Reque
 	http.SetCookie(w, cookie)
 }
 
-func (c *OAuthAuthClient) validateToken(w http.ResponseWriter, _ *http.Request) {
-	http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+func (c *OAuthAuthClient) validateToken(w http.ResponseWriter, req *http.Request) {
+	span, ctx := util.StartSpanFromContext(req.Context(), "auth.oauth.validateToken")
+	defer span.Finish()
+
+	if loginsDisabled {
+		http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+		return
+	}
+
+	t, err := req.Cookie(tokenCookieName)
+	if err != nil || t.Value == "" {
+		log.WithContext(ctx).WithError(err).WithField("token", t).Error(e.New(loginError))
+		http.Error(w, "", http.StatusUnauthorized)
+		return
+	}
+
+	ctx, err = c.updateContextWithAuthenticatedUser(ctx, w, req, t.Value)
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error(e.New(loginError))
+		http.Error(w, "", http.StatusUnauthorized)
+		return
+	}
+
+	user, err := c.getUser(ctx, ctx.Value(model.ContextKeys.UID).(string))
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error(e.New(loginError))
+		http.Error(w, "", http.StatusUnauthorized)
+		return
+	}
+
+	response := make(map[string]interface{})
+	response["user"] = user
+
+	jsonResponse, err := json.Marshal(response)
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error("failed to marshal user json")
+		http.Error(w, "", http.StatusInternalServerError)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, err = w.Write(jsonResponse)
+
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error(e.Wrap(err, "error writing validate-auth-token response"))
+	}
 }
 
-func (c *OAuthAuthClient) handleRedirect(w http.ResponseWriter, _ *http.Request) {
-	http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+func (c *OAuthAuthClient) handleRedirect(w http.ResponseWriter, r *http.Request) {
+	span, ctx := util.StartSpanFromContext(r.Context(), "auth.oauth.handleRedirect")
+	defer span.Finish()
+
+	if loginsDisabled {
+		http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+		return
+	}
+
+	state := util.GenerateRandomString(32)
+	c.setCallbackCookie(w, r, stateCookieName, state)
+
+	clientID := extractClientID(r)
+	c.setCallbackCookie(w, r, oauthClientIDCookieName, clientID)
+
+	cfg, err := c.getOAuthConfig(r)
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error("error getting oauth config")
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
+	http.Redirect(w, r, cfg.AuthCodeURL(state), http.StatusFound)
 }
 
 func (c *OAuthAuthClient) handleLogout(w http.ResponseWriter, req *http.Request) {
@@ -259,14 +435,111 @@ func (c *OAuthAuthClient) handleLogout(w http.ResponseWriter, req *http.Request)
 	}
 }
 
-func (c *OAuthAuthClient) handleOAuth2Callback(w http.ResponseWriter, _ *http.Request) {
-	http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+func (c *OAuthAuthClient) handleOAuth2Callback(w http.ResponseWriter, r *http.Request) {
+	span, ctx := util.StartSpanFromContext(r.Context(), "auth.oauth.handleOAuth2Callback")
+	defer span.Finish()
+
+	if loginsDisabled {
+		http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+		return
+	}
+
+	// validate state cookie
+
+	if provider := r.URL.Query().Get("iss"); provider != "" {
+		span.SetAttribute("provider", provider)
+
+		state, err := generateNonce(16)
+		if err != nil {
+			log.WithContext(ctx).WithError(err).Error("failed to generate state")
+			http.Error(w, "failed to generate state", http.StatusBadRequest)
+			return
+		}
+		c.setCallbackCookie(w, r, stateCookieName, state)
+
+		client := c.oauthClientsByProvider[provider]
+		if client == nil {
+			log.WithContext(ctx).WithField("provider", provider).Error("no oauth client found for provider")
+			http.Error(w, "no oauth client found for provider", http.StatusBadRequest)
+			return
+		}
+		c.setCallbackCookie(w, r, oauthClientIDCookieName, client.oauthConfig.ClientID)
+
+		http.Redirect(w, r, client.oauthConfig.AuthCodeURL(state), http.StatusFound)
+		return
+	}
+
+	state, err := r.Cookie(stateCookieName)
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error("failed to retrieve state cookie")
+		http.Error(w, "state not found", http.StatusBadRequest)
+		return
+	}
+	if r.URL.Query().Get("state") != state.Value {
+		log.WithContext(ctx).WithError(err).Error("failed to validate oauth state")
+		http.Error(w, "state did not match", http.StatusBadRequest)
+		return
+	}
+
+	cfg, err := c.getOAuthConfig(r)
+	if err != nil {
+		log.WithContext(r.Context()).WithError(err).Error("error getting oauth config")
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
+	prov, err := c.getOIDCProvider(r)
+	if err != nil {
+		log.WithContext(r.Context()).WithError(err).Error("error getting oidc provider")
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
+
+	// Verify state and errors.
+	oauth2Token, err := cfg.Exchange(ctx, r.URL.Query().Get("code"))
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error("failed to exchange oauth code")
+		http.Error(w, oauthCallbackError, http.StatusBadRequest)
+		return
+	}
+
+	userInfo, err := prov.UserInfo(ctx, oauth2.StaticTokenSource(oauth2Token))
+	if err != nil {
+		log.WithContext(ctx).WithError(err).Error("failed to get user info")
+		http.Error(w, oauthCallbackError, http.StatusBadRequest)
+		return
+	}
+
+	if err := c.storeUser(ctx, userInfo, r); err != nil {
+		log.WithContext(ctx).WithError(err).Error("failed to store user")
+		http.Error(w, oauthCallbackError, http.StatusBadRequest)
+		return
+	}
+
+	// Extract the ID Token from OAuth2 token.
+	rawIDToken, ok := oauth2Token.Extra("id_token").(string)
+	if !ok {
+		log.WithContext(ctx).WithError(err).Error("failed to extract id_token")
+		http.Error(w, oauthCallbackError, http.StatusBadRequest)
+		return
+	}
+
+	c.setCallbackCookie(w, r, tokenCookieName, rawIDToken)
+	http.Redirect(w, r, fmt.Sprintf("%s/sign_in", env.Config.FrontendUri), http.StatusFound)
+
 }
 
 func (c *OAuthAuthClient) updateContextWithAuthenticatedUser(ctx context.Context, w http.ResponseWriter, req *http.Request, token string) (context.Context, error) {
 	span, ctx := util.StartSpanFromContext(ctx, "auth.oauth.updateContextWithAuthenticatedUser")
 	span.SetAttribute("token", token)
 	defer span.Finish()
+
+	if loginsDisabled {
+		// Keep only the cookie-clearing logout endpoint reachable. All other
+		// OAuth-authenticated requests, including pre-existing sessions, are
+		// rejected before token/session processing.
+		if isOAuthLogoutRequest(req) {
+			return ctx, nil
+		}
+		return ctx, e.New(loginDeprecatedMessage)
+	}
 
 	// Parse and verify ID Token payload.
 	clientID := extractClientID(req)
@@ -333,6 +606,58 @@ func (c *OAuthAuthClient) updateContextWithAuthenticatedUser(ctx context.Context
 	return ctx, nil
 }
 
+func (c *OAuthAuthClient) storeUser(ctx context.Context, userInfo *oidc.UserInfo, r *http.Request) error {
+	span, ctx := util.StartSpanFromContext(ctx, "auth.oauth.storeUser")
+	defer span.Finish()
+
+	prov, err := c.getOIDCProvider(r)
+	if err != nil {
+		return err
+	}
+	user := auth.UserRecord{
+		UserInfo: &auth.UserInfo{
+			UID:         userInfo.Subject,
+			DisplayName: userInfo.Profile,
+			Email:       userInfo.Email,
+			ProviderID:  prov.UserInfoEndpoint(),
+		},
+		// sso email always verified by provider
+		EmailVerified: true,
+	}
+	if err := userInfo.Claims(&user); err != nil {
+		return err
+	}
+	if err := userInfo.Claims(&user.CustomClaims); err != nil {
+		return err
+	}
+
+	if name, ok := user.CustomClaims["name"]; ok {
+		user.UserInfo.DisplayName, _ = name.(string)
+	}
+	if user.UserInfo.PhotoURL == "" {
+		if picture, ok := user.CustomClaims["picture"]; ok {
+			user.UserInfo.PhotoURL, _ = picture.(string)
+		}
+	}
+
+	span.SetAttribute("UID", user.UID)
+	span.SetAttribute("DisplayName", user.DisplayName)
+	span.SetAttribute("Email", user.Email)
+	span.SetAttribute("ProviderID", user.ProviderID)
+	span.SetAttribute("User", user)
+
+	log.WithContext(ctx).WithField("uid", user.UID).WithField("user", user).WithField("userInfo", *userInfo).Info("storing oauth user")
+	if err := c.store.Redis.Cache.Set(&cache.Item{
+		Ctx:   ctx,
+		Key:   fmt.Sprintf(`user-%s`, user.UID),
+		Value: &user,
+		TTL:   loginExpiry,
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (c *OAuthAuthClient) getUser(ctx context.Context, uid string) (*auth.UserRecord, error) {
 	span, ctx := util.StartSpanFromContext(ctx, "auth.oauth.getUser")
 	defer span.Finish()
@@ -378,11 +703,25 @@ func NewOAuthClient(ctx context.Context, store *store.Store) (*OAuthAuthClient, 
 	}
 
 	oauthClientsByID := make(map[string]*OAuthClient)
+	oauthClientsByProvider := make(map[string]*OAuthClient)
 	for _, ssoClient := range ssoClients {
 		log.WithContext(ctx).WithField("clientID", ssoClient.ClientID).Info("setting up oauth client")
 		provider, err := oidc.NewProvider(ctx, ssoClient.ProviderURL)
 		if err != nil {
 			log.WithContext(ctx).WithError(err).Fatalf("failed to connect to oauth oidc provider")
+		}
+
+		// Configure an OpenID Connect aware OAuth2 client.
+		oauth2Config := oauth2.Config{
+			ClientID:     ssoClient.ClientID,
+			ClientSecret: ssoClient.ClientSecret,
+			RedirectURL:  env.Config.OAuthRedirectUrl,
+
+			// Discovery returns the OAuth2 endpoints.
+			Endpoint: provider.Endpoint(),
+
+			// "openid" is a required scope for OpenID Connect flows.
+			Scopes: []string{oidc.ScopeOpenID, "profile", "email"},
 		}
 
 		if _, ok := oauthClientsByID[ssoClient.ClientID]; ok {
@@ -391,11 +730,13 @@ func NewOAuthClient(ctx context.Context, store *store.Store) (*OAuthAuthClient, 
 			oauthClientsByID[ssoClient.ClientID] = &OAuthClient{
 				domains:      []string{ssoClient.Domain},
 				oidcProvider: provider,
+				oauthConfig:  &oauth2Config,
 			}
 		}
+		oauthClientsByProvider[ssoClient.ProviderURL] = oauthClientsByID[ssoClient.ClientID]
 	}
 
-	return &OAuthAuthClient{store: store, oauthClientsByID: oauthClientsByID}, nil
+	return &OAuthAuthClient{store, oauthClientsByID, oauthClientsByProvider}, nil
 }
 
 func authenticateToken(ctx context.Context, tokenString string) (jwt.MapClaims, error) {
@@ -454,4 +795,14 @@ func extractClientID(r *http.Request) string {
 	}
 
 	return ""
+}
+
+func generateNonce(length int) (string, error) {
+	bytes := make([]byte, length)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+	// Use URL-safe base64 encoding (no padding)
+	nonce := base64.RawURLEncoding.EncodeToString(bytes)
+	return nonce, nil
 }
