@@ -11,8 +11,23 @@ describe('client recording spec', () => {
 				}
 			})
 		})
+		cy.intercept('POST', '/v1/traces', (req) => {
+			req.alias = 'oteltraces'
+		})
+		cy.intercept('POST', '/v1/metrics', (req) => {
+			req.alias = 'otelmetrics'
+		})
 		cy.visit('/')
 		cy.window().then((win) => {
+			// OTel telemetry is recorded for anonymous sessions too; these
+			// assertions previously lived in the password login spec.
+			cy.wait('@otelmetrics', { timeout: 30 * 1000 })
+				.its('request.body.resourceMetrics.0.scopeMetrics.0.metrics.0')
+				.should('have.property', 'name')
+			cy.wait('@oteltraces', { timeout: 30 * 1000 })
+				.its('request.body.resourceSpans.0.scopeSpans.0.spans.0')
+				.should('have.property', 'name')
+
 			// delay can be long because the client test might run first, and waiting for vite to have the dev bundle ready can take a while.
 			cy.wait('@initializeSession', { timeout: 90 * 1000 })
 

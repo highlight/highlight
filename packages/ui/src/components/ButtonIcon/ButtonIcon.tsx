@@ -23,6 +23,7 @@ export const ButtonIcon = forwardRef<HTMLButtonElement, Props>(
 			disabled,
 			cssClass,
 			className,
+			'aria-label': ariaLabel,
 			type = 'button',
 		},
 		ref,
@@ -39,6 +40,7 @@ export const ButtonIcon = forwardRef<HTMLButtonElement, Props>(
 				onClick={onClick}
 				disabled={disabled}
 				type={type}
+				aria-label={ariaLabel}
 				ref={ref}
 			>
 				{icon}

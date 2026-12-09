@@ -1,5 +1,6 @@
 import { useAuthContext } from '@authentication/AuthContext'
 import { Box } from '@highlight-run/ui/components'
+import { DeprecationModal } from '@pages/Auth/DeprecationModal'
 import { MultiFactor } from '@pages/Auth/MultiFactor'
 import { ResetPassword } from '@pages/Auth/ResetPassword'
 import { SignIn } from '@pages/Auth/SignIn'
@@ -29,6 +30,7 @@ export const AuthRouter: React.FC = () => {
 
 	return (
 		<Landing>
+			<DeprecationModal />
 			<Box cssClass={styles.container}>
 				<Routes>
 					<Route

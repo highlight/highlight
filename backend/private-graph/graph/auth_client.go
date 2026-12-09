@@ -31,7 +31,22 @@ import (
 
 const (
 	oauthClientIDCookieName = "highlight_oauth_client_id"
+	loginDeprecatedMessage  = "Highlight is deprecated. Please use LaunchDarkly instead."
 )
+
+// loginsDisabled disables OAuth login and all OAuth-authenticated user sessions.
+// Set it to false to restore the previous OAuth login behavior.
+var loginsDisabled = true
+
+// isOAuthLogoutRequest matches only the cookie-clearing OAuth logout endpoint
+// in both private-graph runtime mount forms. It must not be broadened to other
+// paths or methods.
+func isOAuthLogoutRequest(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodPost {
+		return false
+	}
+	return r.URL.Path == "/oauth/logout" || r.URL.Path == "/private/oauth/logout"
+}
 
 type Client interface {
 	updateContextWithAuthenticatedUser(ctx context.Context, w http.ResponseWriter, r *http.Request, token string) (context.Context, error)
@@ -341,6 +356,11 @@ func (c *OAuthAuthClient) validateToken(w http.ResponseWriter, req *http.Request
 	span, ctx := util.StartSpanFromContext(req.Context(), "auth.oauth.validateToken")
 	defer span.Finish()
 
+	if loginsDisabled {
+		http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+		return
+	}
+
 	t, err := req.Cookie(tokenCookieName)
 	if err != nil || t.Value == "" {
 		log.WithContext(ctx).WithError(err).WithField("token", t).Error(e.New(loginError))
@@ -384,6 +404,11 @@ func (c *OAuthAuthClient) handleRedirect(w http.ResponseWriter, r *http.Request)
 	span, ctx := util.StartSpanFromContext(r.Context(), "auth.oauth.handleRedirect")
 	defer span.Finish()
 
+	if loginsDisabled {
+		http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+		return
+	}
+
 	state := util.GenerateRandomString(32)
 	c.setCallbackCookie(w, r, stateCookieName, state)
 
@@ -413,6 +438,12 @@ func (c *OAuthAuthClient) handleLogout(w http.ResponseWriter, req *http.Request)
 func (c *OAuthAuthClient) handleOAuth2Callback(w http.ResponseWriter, r *http.Request) {
 	span, ctx := util.StartSpanFromContext(r.Context(), "auth.oauth.handleOAuth2Callback")
 	defer span.Finish()
+
+	if loginsDisabled {
+		http.Error(w, loginDeprecatedMessage, http.StatusForbidden)
+		return
+	}
+
 	// validate state cookie
 
 	if provider := r.URL.Query().Get("iss"); provider != "" {
@@ -499,6 +530,16 @@ func (c *OAuthAuthClient) updateContextWithAuthenticatedUser(ctx context.Context
 	span, ctx := util.StartSpanFromContext(ctx, "auth.oauth.updateContextWithAuthenticatedUser")
 	span.SetAttribute("token", token)
 	defer span.Finish()
+
+	if loginsDisabled {
+		// Keep only the cookie-clearing logout endpoint reachable. All other
+		// OAuth-authenticated requests, including pre-existing sessions, are
+		// rejected before token/session processing.
+		if isOAuthLogoutRequest(req) {
+			return ctx, nil
+		}
+		return ctx, e.New(loginDeprecatedMessage)
+	}
 
 	// Parse and verify ID Token payload.
 	clientID := extractClientID(req)

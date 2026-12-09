@@ -1,38 +1,50 @@
+const LAUNCHDARKLY_URL = 'https://app.launchdarkly.com'
+
+const expectDeprecationModal = () => {
+	cy.get('[role="dialog"]')
+		.should('be.visible')
+		.within(() => {
+			cy.get('h2').should('have.text', 'Highlight is deprecated')
+			cy.contains(
+				'This Highlight instance is deprecated. Please use LaunchDarkly instead.',
+			)
+			cy.get('a')
+				.should('have.text', 'Go to LaunchDarkly')
+				.and('have.attr', 'href', LAUNCHDARKLY_URL)
+		})
+}
+
+const dismissDeprecationModal = () => {
+	cy.get('[role="dialog"]').find('button[aria-label="Close dialog"]').click()
+	cy.get('[role="dialog"]').should('not.be.visible')
+}
+
 describe('login spec', () => {
 	beforeEach(() => {
-		// Assign aliases to GraphQL requests based on operation name.
-		cy.intercept('POST', '/public', (req) => {
-			req.alias = req.body.operationName
-		})
-		cy.intercept('POST', '/v1/traces', (req) => {
-			req.alias = 'oteltraces'
-		})
-		cy.intercept('POST', '/v1/metrics', (req) => {
-			req.alias = 'otelmetrics'
-		})
+		cy.intercept('POST', '/private/login').as('passwordLogin')
 	})
 
-	it('allows you to log in using ADMIN_PASSWORD', () => {
-		cy.visit('/1/buttons').wait(1000)
-		cy.title().then((title) => {
-			console.log('TITLE', title)
-			if (title === 'About You') {
-			}
-		})
-		cy.get('[name="email"]').type('demo@user.com').blur()
-		cy.get('[name="password"]').type('password')
-		cy.get('button[type="submit"]').click().wait(1000)
+	it('shows the deprecation dialog and keeps password login working', () => {
+		cy.visit('/1/buttons')
 
-		// Ensure client requests are made
-		cy.wait('@otelmetrics')
-			.its('request.body.resourceMetrics.0.scopeMetrics.0.metrics.0')
-			.should('have.property', 'name')
-		cy.wait('@oteltraces')
-			.its('request.body.resourceSpans.0.scopeSpans.0.spans.0')
-			.should('have.property', 'name')
-		cy.wait('@initializeSession')
-			.its('request.body.variables')
-			.should('have.property', 'session_secure_id')
-		cy.wait('@PushPayloadCompressed')
+		cy.location('pathname').should('eq', '/sign_in')
+		expectDeprecationModal()
+		dismissDeprecationModal()
+
+		cy.get('[name="email"]').type('demo@user.com').blur()
+		cy.get('[name="password"]').should('be.visible').type('password')
+		cy.get('button[type="submit"]').click()
+
+		cy.wait('@passwordLogin').its('response.statusCode').should('eq', 200)
+
+		// Password auth is intentionally unchanged by the OAuth-only
+		// deprecation, so the pre-PR password login still succeeds.
+		cy.window().then((win) => {
+			const data = JSON.parse(
+				win.localStorage.getItem('XNnrgjSyZjjEANuxFBG4nXw4p8GvMtrK') ||
+					'{}',
+			)
+			expect(data.token).to.be.a('string').and.not.be.empty
+		})
 	})
 })
