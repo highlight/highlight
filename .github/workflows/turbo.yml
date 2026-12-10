@@ -88,6 +88,14 @@ jobs:
                   GIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
                   PREVIEW: ${{ github.event.pull_request.head.repo.full_name == 'highlight/highlight' && github.ref != 'refs/heads/main' }}
 
+            - name: Upload frontend sourcemaps
+              if: github.ref == 'refs/heads/main'
+              continue-on-error: true
+              run: yarn sourcemaps:frontend
+              env:
+                  HIGHLIGHT_API_KEY: ${{ secrets.HIGHLIGHT_SOURCEMAP_API_KEY }}
+                  APP_VERSION: ${{ github.event.pull_request.head.sha || github.sha }}
+
             - name: Configure yarn npm registry credentials
               if: github.event.pull_request.head.repo.full_name == 'highlight/highlight' || github.ref == 'refs/heads/main'
               run: |
