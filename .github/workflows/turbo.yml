@@ -11,7 +11,10 @@ jobs:
     yarn-monorepo:
         name: Build Yarn Turborepo
         timeout-minutes: 60
-        runs-on: ubuntu-latest
+        # Pinned to Ubuntu 22.04: Playwright 1.42.1's `install --with-deps`
+        # only supports 22.04-era apt packages, and ubuntu-latest now
+        # resolves to Ubuntu 26.04, where those packages have no candidate.
+        runs-on: ubuntu-22.04
         # configures turborepo Remote Caching
         env:
             TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
