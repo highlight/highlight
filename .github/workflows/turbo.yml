@@ -82,13 +82,6 @@ jobs:
                   DOPPLER_TOKEN: ${{ secrets.DOPPLER_PROD_RENDER_SECRET }}
                   REACT_APP_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
-            - name: Upload frontend sourcemaps
-              if: github.ref == 'refs/heads/main'
-              run: yarn sourcemaps:frontend
-              env:
-                  HIGHLIGHT_API_KEY: ${{ secrets.HIGHLIGHT_SOURCEMAP_API_KEY }}
-                  APP_VERSION: ${{ github.event.pull_request.head.sha || github.sha }}
-
             - name: Upload frontend code
               run: yarn publish:frontend
               env:
