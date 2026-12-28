@@ -25,6 +25,7 @@ For node.js environments; reports backend errrors, while matching them to fronte
 -   NPM Package: [@highlight-run/node](https://www.npmjs.com/package/@highlight-run/node)
 -   Setup Docs: https://www.highlight.io/docs/sdk/nodejs
 -   SDK Reference Docs: https://www.highlight.io/docs/sdk/nodejs
+-   [SvelteKit 3 server instrumentation](../docs-content/getting-started/4_server/2_js/sveltekit.md)
 
 ### Next.js Library (`@highlight-run/next`)
 
